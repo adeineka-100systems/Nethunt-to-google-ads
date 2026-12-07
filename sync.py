@@ -8,14 +8,18 @@ NetHunt -> Google Ads: коригування конверсій "Prom Purchase 
     Етап угоди не враховується ("Втрачена угода" не видаляється).
   - Після RETRACT замовлення більше не чіпаємо.
 
-Результат пишеться в Google Таблицю, аркуш "upload" (формат шаблону коригувань Google Ads).
-Google Ads забирає його запланованим завантаженням.
+Коригування записуються в Google Таблицю (аркуш "upload" - журнал) і відправляються напряму
+в Google Ads API (ConversionAdjustmentUploadService) від імені того ж сервісного акаунта.
+Колонка "Sent to Ads" у "upload": час відправки або помилка. Рядки без позначки
+(наприклад, поки сервісному акаунту ще не дали доступ до кабінету) відправляються наступним запуском.
 Стан (що вже відправлено) зберігається в аркуші "state", а не в репозиторії.
 
 Змінні середовища (GitHub Secrets):
   NETHUNT_EMAIL, NETHUNT_API_KEY  - доступ до NetHunt
-  GOOGLE_SA_JSON                  - JSON-ключ сервісного акаунта Google з доступом до таблиці
+  GOOGLE_SA_JSON                  - JSON-ключ сервісного акаунта Google (таблиця + Google Ads API)
   SHEET_ID                        - ID Google Таблиці
+  GOOGLE_ADS_CUSTOMER_ID          - необов'язково, за замовчуванням 6514390191 (M / Izovata.pro)
+  GOOGLE_ADS_API_VERSION          - необов'язково, напр. v25 (інакше пробуємо кілька останніх)
 """
 import json
 import os
@@ -25,6 +29,8 @@ from zoneinfo import ZoneInfo
 
 import gspread
 import requests
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2 import service_account
 
 LEADS_FOLDER_ID = "66222a15ab47d5633b86611e"  # Leads
 DEALS_FOLDER_ID = "62a208e4331b7b685df23e2d"  # В2С угоди
@@ -44,7 +50,11 @@ F_DEAL_LEAD_LINK = "Пов'язані записи"
 API = "https://nethunt.com/api/v1/zapier"
 STATE_HEADER = ["Order ID", "Lead ID", "Lead created", "Status", "Value", "Changed at", "Pending"]
 UPLOAD_HEADER = ["Order ID", "Conversion Name", "Adjustment Time", "Adjustment Type",
-                 "Adjusted Value", "Adjusted Value Currency"]
+                 "Adjusted Value", "Adjusted Value Currency", "Sent to Ads"]
+ADS_CUSTOMER_ID = re.sub(r"\D", "", os.environ.get("GOOGLE_ADS_CUSTOMER_ID", "") or "6514390191")
+ADS_API_VERSIONS = [v for v in [os.environ.get("GOOGLE_ADS_API_VERSION", "").strip()] if v] or \
+    ["v25", "v24", "v23", "v22", "v21"]
+ADS_SCOPE = "https://www.googleapis.com/auth/adwords"
 
 
 # ---------------- NetHunt ----------------
@@ -132,7 +142,7 @@ def open_sheet():
             w = ss.worksheet(name)
         except gspread.WorksheetNotFound:
             w = ss.add_worksheet(name, rows=1000, cols=len(header))
-        if not w.row_values(1):
+        if w.row_values(1) != header:
             w.update(range_name="A1", values=[header])
         return w
 
@@ -167,6 +177,119 @@ def save_state(w, st):
     w.batch_clear(["A2:G10000"])
     if rows:
         w.update(range_name="A2", values=rows, value_input_option="RAW")
+
+
+# ---------------- Google Ads API ----------------
+
+class AdsClient:
+    def __init__(self):
+        info = json.loads(os.environ["GOOGLE_SA_JSON"])
+        self.creds = service_account.Credentials.from_service_account_info(info, scopes=[ADS_SCOPE])
+        self.version = None
+        self.action = None
+
+    def _headers(self):
+        if not self.creds.valid:
+            self.creds.refresh(GoogleAuthRequest())
+        return {"Authorization": f"Bearer {self.creds.token}", "Content-Type": "application/json"}
+
+    def _post(self, path, body):
+        """POST до першої версії API, яка існує (404 = версії немає)."""
+        versions = [self.version] if self.version else ADS_API_VERSIONS
+        last = None
+        for v in versions:
+            r = requests.post(f"https://googleads.googleapis.com/{v}/customers/{ADS_CUSTOMER_ID}{path}",
+                              headers=self._headers(), json=body, timeout=60)
+            if r.status_code == 404 and not self.version:
+                last = r
+                continue
+            self.version = v
+            return r
+        return last
+
+    def conversion_action(self):
+        if self.action:
+            return self.action
+        name = CONVERSION_NAME.replace("'", "\\'")
+        r = self._post("/googleAds:search", {"query": (
+            "SELECT conversion_action.resource_name, conversion_action.name FROM conversion_action "
+            f"WHERE conversion_action.name = '{name}'")})
+        if r is None or r.status_code >= 300:
+            raise AdsError(r)
+        rows = r.json().get("results") or []
+        if not rows:
+            raise RuntimeError(f"У Google Ads немає дії-конверсії '{CONVERSION_NAME}'")
+        self.action = rows[0]["conversionAction"]["resourceName"]
+        return self.action
+
+    def upload(self, rows):
+        """rows: рядки аркуша upload. Повертає список результатів (None = успіх, інакше текст помилки)."""
+        action = self.conversion_action()
+        adjustments = []
+        for r in rows:
+            a = {"conversionAction": action, "orderId": r[0],
+                 "adjustmentType": "RETRACTION" if r[3] == "RETRACT" else "RESTATEMENT",
+                 "adjustmentDateTime": ads_time(r[2])}
+            if r[3] != "RETRACT":
+                a["restatementValue"] = {"adjustedValue": to_num(r[4]), "currencyCode": r[5] or CURRENCY}
+            adjustments.append(a)
+        resp = self._post(":uploadConversionAdjustments",
+                          {"conversionAdjustments": adjustments, "partialFailure": True})
+        if resp is None or resp.status_code >= 300:
+            raise AdsError(resp)
+        body = resp.json()
+        errors = {}
+        for d in ((body.get("partialFailureError") or {}).get("details") or []):
+            for e in (d.get("errors") or []):
+                idx = None
+                for el in ((e.get("location") or {}).get("fieldPathElements") or []):
+                    if el.get("fieldName") == "conversion_adjustments" and "index" in el:
+                        idx = el["index"]
+                if idx is not None:
+                    errors[idx] = (e.get("message") or json.dumps(e.get("errorCode")))[:200]
+        if not errors and (body.get("partialFailureError") or {}).get("message"):
+            msg = body["partialFailureError"]["message"][:200]
+            return [msg] * len(rows)
+        return [errors.get(i) for i in range(len(rows))]
+
+
+class AdsError(Exception):
+    def __init__(self, resp):
+        self.status = getattr(resp, "status_code", None)
+        try:
+            text = json.dumps(resp.json(), ensure_ascii=False)
+        except Exception:
+            text = getattr(resp, "text", "") or "no response"
+        super().__init__(f"Google Ads API {self.status}: {text[:500]}")
+
+
+def ads_time(sheet_time):
+    """'2026-11-28 12:22:10+0200' -> '2026-11-28 12:22:10+02:00'"""
+    d = datetime.strptime(sheet_time, "%Y-%m-%d %H:%M:%S%z")
+    return d.isoformat(sep=" ")
+
+
+def send_to_ads(w_upload, now):
+    """Відправляє в Google Ads рядки аркуша upload без позначки 'Sent to Ads'."""
+    all_rows = [(r + [""] * 7)[:7] for r in w_upload.get_all_values()[1:]]
+    todo = [i for i, r in enumerate(all_rows) if r[0] and not r[6]]
+    if not todo:
+        return "ads: nothing to send"
+    stamp = now.astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        results = AdsClient().upload([all_rows[i] for i in todo])
+    except AdsError as e:
+        # немає доступу (сервісний акаунт ще не схвалили) тощо: рядки лишаються в черзі
+        print(str(e))
+        return f"ads: not sent ({e.status}), {len(todo)} waiting"
+    except Exception as e:  # мережа, ключ тощо - не ламаємо решту синхронізації
+        print(f"Google Ads: {type(e).__name__}: {e}")
+        return f"ads: not sent ({type(e).__name__}), {len(todo)} waiting"
+    for i, err in zip(todo, results):
+        all_rows[i][6] = f"sent {stamp}" if err is None else f"error {stamp}: {err}"
+    w_upload.update(range_name="G2", values=[[r[6]] for r in all_rows], value_input_option="RAW")
+    ok = sum(1 for e in results if e is None)
+    return f"ads: sent {ok}, errors {len(results) - ok}"
 
 
 # ---------------- основна логіка ----------------
@@ -232,23 +355,24 @@ def main():
             s["pending"] = False
             continue
         if s["status"] == "RETRACT":
-            rows.append([s["orderId"], CONVERSION_NAME, adj_time, "RETRACT", "", ""])
+            rows.append([s["orderId"], CONVERSION_NAME, adj_time, "RETRACT", "", "", ""])
         else:
-            rows.append([s["orderId"], CONVERSION_NAME, adj_time, "RESTATE", f"{s['value']:.2f}", CURRENCY])
+            rows.append([s["orderId"], CONVERSION_NAME, adj_time, "RESTATE", f"{s['value']:.2f}", CURRENCY, ""])
         s["pending"] = False
 
     # старі рядки (>55 днів) прибираємо
     existing = w_upload.get_all_values()[1:]
     cutoff = now - timedelta(days=55)
-    keep = [r for r in existing if r and r[0] and _row_time(r) >= cutoff]
+    keep = [(r + [""] * 7)[:7] for r in existing if r and r[0] and _row_time(r) >= cutoff]
     all_rows = keep + rows
-    w_upload.batch_clear(["A2:F100000"])
+    w_upload.batch_clear(["A2:G100000"])
     if all_rows:
         w_upload.update(range_name="A2", values=all_rows, value_input_option="RAW")
 
     save_state(w_state, state)
     save_meta(w_meta, meta)
-    msg = f"leads={len(leads)} deals={len(deals)} new_adjustments={len(rows)}"
+    ads_msg = send_to_ads(w_upload, now)
+    msg = f"leads={len(leads)} deals={len(deals)} new_adjustments={len(rows)} {ads_msg}"
     w_log.append_row([now.astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S"), msg])
     print(msg)
 
