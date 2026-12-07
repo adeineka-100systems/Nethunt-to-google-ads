@@ -25,7 +25,9 @@ NetHunt -> Meta Conversions API:
   позначається як відправлена (meta_status = "sent (test)") і повторно не піде.
 
 Змінні середовища (GitHub Secrets):
-  NETHUNT_EMAIL, NETHUNT_API_KEY, META_PIXEL_ID, META_ACCESS_TOKEN,
+  NETHUNT_EMAIL, NETHUNT_API_KEY,
+  META_PIXEL_ID, META_ACCESS_TOKEN                  - піксель BUDMO (угоди з тегом bud-mo / Будьмо)
+  META_STOKRAT_PIXEL_ID, META_STOKRAT_ACCESS_TOKEN  - піксель Stokrat (тег stokrat / Стократ)
   GOOGLE_SA_JSON, SHEET_ID                       - обов'язкові
   META_TEST_EVENT_CODE                           - лише для тесту
   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID           - необов'язково, сповіщення про помилки
@@ -64,6 +66,12 @@ POT_MAX_LOOKUPS = 400      # не більше стільки запитів д�
 POT_KEEP_DAYS = 14
 POT_BACKFILL_UNTIL = datetime(2026, 12, 4, tzinfo=timezone.utc)  # після цього файл досилання ігнорується
 CURRENCY = "UAH"
+# Сайт угоди визначається тегами поля "Джерело". Кожен сайт - свій піксель (набір даних) Meta.
+# Угоди інших сайтів (sanich, izovata, vidnova, powerhome, ...) не відправляються.
+SITES = {
+    "budmo":   {"tags": ("bud-mo", "будьмо"),     "pixel": "META_PIXEL_ID",         "token": "META_ACCESS_TOKEN"},
+    "stokrat": {"tags": ("stokrat", "стократ"),   "pixel": "META_STOKRAT_PIXEL_ID", "token": "META_STOKRAT_ACCESS_TOKEN"},
+}
 MAX_AGE_DAYS = 6
 RETRY_DELAYS_MIN = [1, 10, 60]   # далі кожні 6 год
 RETRY_LATER_MIN = 360
@@ -228,6 +236,20 @@ def deal_kind(f):
     return None
 
 
+def site_ready(site):
+    cfg = SITES[site]
+    return bool(os.environ.get(cfg["pixel"], "").strip() and os.environ.get(cfg["token"], "").strip())
+
+
+def deal_site(f):
+    """Ключ сайту з SITES за тегами "Джерело", лише якщо для нього задано піксель і токен; інакше None."""
+    tags = [x.lower() for x in values(f.get(F["source"]))]
+    for site, cfg in SITES.items():
+        if any(t in tag for tag in tags for t in cfg["tags"]):
+            return site if site_ready(site) else None
+    return None
+
+
 def close_time(f, now):
     """(event_time, close_dt) або (None, причина пропуску)."""
     close = parse_dt(f.get(F["close_analytics"]))
@@ -301,13 +323,14 @@ def build_event(deal, contact, now):
                       etime, value, is_call), None
 
 
-def send_to_meta(event):
+def send_to_meta(event, site):
     payload = {"data": [event]}
     if TEST_CODE:
         payload["test_event_code"] = TEST_CODE
-    url = f"https://graph.facebook.com/{API_VERSION}/{os.environ['META_PIXEL_ID']}/events"
+    cfg = SITES[site]
+    url = f"https://graph.facebook.com/{API_VERSION}/{os.environ[cfg['pixel']].strip()}/events"
     try:
-        r = requests.post(url, params={"access_token": os.environ["META_ACCESS_TOKEN"]}, json=payload, timeout=60)
+        r = requests.post(url, params={"access_token": os.environ[cfg["token"]].strip()}, json=payload, timeout=60)
     except requests.RequestException as e:
         return None, f"network: {type(e).__name__}"
     try:
@@ -398,7 +421,8 @@ def process_potential(updated, w_pot, now, mode, log_rows):
         value = to_num(f.get(F["budget"]))
         created = parse_dt(deal.get("createdAt"))
         prev = pot.get(deal_id)
-        if kind is None or value <= 0 or created is None or now - created > timedelta(days=MAX_AGE_DAYS):
+        site = deal_site(f)
+        if kind is None or site is None or value <= 0 or created is None or now - created > timedelta(days=MAX_AGE_DAYS):
             # стара угода, якій просто щось змінили: бюджет з'явився давно, Meta таку подію вже не прийме
             if prev:
                 prev[7] = "v2"
@@ -420,7 +444,7 @@ def process_potential(updated, w_pot, now, mode, log_rows):
         if cid and cid not in contacts:
             contacts[cid] = find_record(CONTACTS_FOLDER_ID, cid)
         event = make_event(deal, contacts.get(cid), name, f"pot_{deal_id}", etime, value, is_call)
-        code, body = send_to_meta(event)
+        code, body = send_to_meta(event, site)
         sent_count += 1
         stamp = now.astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S")
         deal_no = first(f.get(F["number"]))
@@ -432,7 +456,7 @@ def process_potential(updated, w_pot, now, mode, log_rows):
         if code == 200 and isinstance(body, dict) and body.get("events_received") == 1:
             status = "sent (test)" if mode == "test" else "sent"
             pot[deal_id] = [deal_id, deal_no, name, value, etime_s, stamp, status, "v2"]
-            log_rows.append([stamp, mode, deal_id, deal_no, name, value, fields_used, code, "sent", fbtrace])
+            log_rows.append([stamp, f"{mode}/{site}", deal_id, deal_no, name, value, fields_used, code, "sent", fbtrace])
         else:
             err_obj = body.get("error") if isinstance(body, dict) else None
             err = (err_obj.get("message") if isinstance(err_obj, dict) else None) or str(body)[:200]
@@ -440,7 +464,7 @@ def process_potential(updated, w_pot, now, mode, log_rows):
                 isinstance(err_obj, dict) and err_obj.get("code") in (4, 17, 32, 613))
             pot[deal_id] = [deal_id, deal_no, name, value, etime_s, stamp,
                             ("retry: " if retryable else "error: ") + err[:200], "v2"]
-            log_rows.append([stamp, mode, deal_id, deal_no, name, value, fields_used, code or "", f"error: {err}", fbtrace])
+            log_rows.append([stamp, f"{mode}/{site}", deal_id, deal_no, name, value, fields_used, code or "", f"error: {err}", fbtrace])
             if not retryable:
                 auth = isinstance(err_obj, dict) and err_obj.get("code") in (102, 190)
                 msg = (f"META CAPI: ТОКЕН ВІДХИЛЕНО, усі відправки зупинено. {err}" if auth
@@ -461,9 +485,11 @@ def process_potential(updated, w_pot, now, mode, log_rows):
 # ---------------- основний цикл ----------------
 
 def main():
-    if not os.environ.get("META_PIXEL_ID") or not os.environ.get("META_ACCESS_TOKEN"):
-        print("META_PIXEL_ID / META_ACCESS_TOKEN ще не задані в Secrets - пропускаю запуск")
+    ready = [k for k in SITES if site_ready(k)]
+    if not ready:
+        print("Жодного пікселя не задано в Secrets - пропускаю запуск")
         return
+    print("pixels:", ", ".join(ready))
     now = datetime.now(timezone.utc)
     mode = "test" if TEST_CODE else "prod"
     w_state, w_queue, w_log, w_pot = open_sheets()
@@ -495,7 +521,7 @@ def main():
                 continue
             d = find_record(DEALS_FOLDER_ID, deal_id)
             f = (d or {}).get("fields") or {}
-            if not d or first(f.get(F["stage"])) != WON_STAGE or deal_kind(f) != "call":
+            if not d or first(f.get(F["stage"])) != WON_STAGE or deal_kind(f) != "call" or deal_site(f) is None:
                 reclassed.add(deal_id)
                 continue
             cid = first(f.get(F["contact"]))
@@ -504,7 +530,7 @@ def main():
             if skip:
                 reclassed.add(deal_id)
                 continue
-            code, body = send_to_meta(ev)
+            code, body = send_to_meta(ev, deal_site(f))
             ok = code == 200 and isinstance(body, dict) and body.get("events_received") == 1
             print(f"reclass {first(f.get(F['number']))}: {ev['event_name']} http={code} ok={ok}")
             if ok:
@@ -521,7 +547,8 @@ def main():
     log_rows, hard_errors = [], []
     for deal_id, deal in deals.items():
         f = deal.get("fields") or {}
-        if first(f.get(F["stage"])) != WON_STAGE or deal_kind(f) is None:
+        site = deal_site(f)
+        if first(f.get(F["stage"])) != WON_STAGE or deal_kind(f) is None or site is None:
             queue.pop(deal_id, None)
             continue
         status = first(f.get(F["status"]))
@@ -543,10 +570,10 @@ def main():
         if skip:
             nh_update(deal_id, {F["status"]: skip})
             queue.pop(deal_id, None)
-            log_rows.append([stamp, mode, deal_id, deal_no, "", "", "", "", skip, ""])
+            log_rows.append([stamp, f"{mode}/{site}", deal_id, deal_no, "", "", "", "", skip, ""])
             continue
 
-        code, body = send_to_meta(event)
+        code, body = send_to_meta(event, site)
         fields_used = ",".join(sorted(event["user_data"].keys()))
         fbtrace = ""
         if isinstance(body, dict):
@@ -558,7 +585,7 @@ def main():
             nh_update(deal_id, {F["sent_at"]: now.astimezone(TZ).isoformat(timespec="seconds"),
                                 F["sent_value"]: value, F["status"]: "sent (test)" if mode == "test" else "sent"})
             queue.pop(deal_id, None)
-            log_rows.append([stamp, mode, deal_id, deal_no, event["event_name"], value, fields_used, code, "sent", fbtrace])
+            log_rows.append([stamp, f"{mode}/{site}", deal_id, deal_no, event["event_name"], value, fields_used, code, "sent", fbtrace])
             continue
 
         if isinstance(body, dict) and isinstance(body.get("error"), dict):
@@ -567,7 +594,7 @@ def main():
             err = str(body)[:200]
         retryable = code is None or code >= 500 or code == 429 or (
             isinstance(body, dict) and isinstance(body.get("error"), dict) and body["error"].get("code") in (4, 17, 32, 613))
-        log_rows.append([stamp, mode, deal_id, deal_no, event["event_name"], value, fields_used, code or "", f"error: {err}", fbtrace])
+        log_rows.append([stamp, f"{mode}/{site}", deal_id, deal_no, event["event_name"], value, fields_used, code or "", f"error: {err}", fbtrace])
         nh_update(deal_id, {F["status"]: f"error: {err}"[:250]})
 
         if retryable:
