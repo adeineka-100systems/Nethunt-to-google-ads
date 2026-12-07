@@ -27,6 +27,8 @@ jobs:
           SHEET_ID: ${{ secrets.SHEET_ID }}
           META_PIXEL_ID: ${{ secrets.META_PIXEL_ID }}
           META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          META_STOKRAT_PIXEL_ID: ${{ secrets.META_STOKRAT_PIXEL_ID }}
+          META_STOKRAT_ACCESS_TOKEN: ${{ secrets.META_STOKRAT_ACCESS_TOKEN }}
           META_TEST_EVENT_CODE: ${{ secrets.META_TEST_EVENT_CODE }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
