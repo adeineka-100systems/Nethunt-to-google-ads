@@ -64,7 +64,7 @@ POT_BACKFILL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "me
 POT_MAX_PER_RUN = 150      # решта піде наступним запуском
 POT_MAX_LOOKUPS = 400      # не більше стільки запитів до NetHunt за запуск на перевірку старих записів
 POT_KEEP_DAYS = 14
-POT_BACKFILL_UNTIL = datetime(2026, 12, 4, tzinfo=timezone.utc)  # після цього файл досилання ігнорується
+POT_BACKFILL_UNTIL = datetime(2026, 12, 14, tzinfo=timezone.utc)  # після цього файл досилання ігнорується
 CURRENCY = "UAH"
 # Сайт угоди визначається тегами поля "Джерело". Кожен сайт - свій піксель (набір даних) Meta.
 # Угоди інших сайтів (sanich, izovata, vidnova, powerhome, ...) не відправляються.
@@ -359,7 +359,7 @@ def open_sheets():
             ws("meta_queue", ["deal_id", "attempts", "next_try", "last_error"]),
             ws("meta_log", ["time", "mode", "deal_id", "deal_no", "event", "value", "user_data_fields",
                             "http", "result", "fbtrace_id"]),
-            ws("meta_potential", ["deal_id", "deal_no", "event", "value", "event_time", "sent_at", "status", "checked"]))
+            ws("meta_potential", ["deal_id", "deal_no", "event", "value", "event_time", "sent_at", "status", "checked", "site"]))
 
 
 def read_kv(w):
@@ -389,7 +389,9 @@ def process_potential(updated, w_pot, now, mode, log_rows):
     """Угоди з бюджетом -> PotentialPurchase / PotentialCall, по одній події на угоду.
     Стан (що вже відправлено) - аркуш meta_potential. Повертає список критичних помилок."""
     rows = w_pot.get_all_values()[1:]
-    pot = {r[0]: (r + [""] * 8)[:8] for r in rows if r and r[0]}
+    pot = {r[0]: (r + [""] * 9)[:9] for r in rows if r and r[0]}
+    for r in pot.values():
+        r[8] = r[8] or "budmo"   # рядки до 7.12 відправлялись у піксель BUDMO
     # PotentialPurchase, відправлені до 27.11 14:35 (тоді Get Call / Chat Online теж ішли як Purchase), перевіряємо ще раз
     recheck = {k for k, r in pot.items() if r[2] == POT_SITE_EVENT and r[6].startswith("sent") and r[7] != "v2"}
     done = {k for k, r in pot.items() if r[6] and not r[6].startswith("retry") and k not in recheck}
@@ -400,7 +402,8 @@ def process_potential(updated, w_pot, now, mode, log_rows):
     if os.path.exists(POT_BACKFILL_FILE) and now < POT_BACKFILL_UNTIL:
         for line in open(POT_BACKFILL_FILE, encoding="utf-8"):
             deal_id = line.split("#")[0].strip()
-            if deal_id and deal_id not in done and deal_id not in seen:
+            # файл перевіряється навіть для вже відправлених: угоду могли відправити в інший піксель
+            if deal_id and deal_id not in seen:
                 cands.append((deal_id, True))
                 seen.add(deal_id)
     for deal_id in recheck - seen:
@@ -429,7 +432,7 @@ def process_potential(updated, w_pot, now, mode, log_rows):
             continue
         is_call = kind == "call"
         name = POT_CALL_EVENT if is_call else POT_SITE_EVENT
-        if prev and prev[6].startswith("sent") and prev[2] == name:
+        if prev and prev[6].startswith("sent") and prev[2] == name and prev[8] == site:
             prev[7] = "v2"                      # уже відправлено з правильною назвою
             continue
         if prev and prev[4]:
@@ -455,7 +458,7 @@ def process_potential(updated, w_pot, now, mode, log_rows):
         etime_s = etime.isoformat(timespec="seconds")
         if code == 200 and isinstance(body, dict) and body.get("events_received") == 1:
             status = "sent (test)" if mode == "test" else "sent"
-            pot[deal_id] = [deal_id, deal_no, name, value, etime_s, stamp, status, "v2"]
+            pot[deal_id] = [deal_id, deal_no, name, value, etime_s, stamp, status, "v2", site]
             log_rows.append([stamp, f"{mode}/{site}", deal_id, deal_no, name, value, fields_used, code, "sent", fbtrace])
         else:
             err_obj = body.get("error") if isinstance(body, dict) else None
@@ -463,7 +466,7 @@ def process_potential(updated, w_pot, now, mode, log_rows):
             retryable = code is None or code >= 500 or code == 429 or (
                 isinstance(err_obj, dict) and err_obj.get("code") in (4, 17, 32, 613))
             pot[deal_id] = [deal_id, deal_no, name, value, etime_s, stamp,
-                            ("retry: " if retryable else "error: ") + err[:200], "v2"]
+                            ("retry: " if retryable else "error: ") + err[:200], "v2", site]
             log_rows.append([stamp, f"{mode}/{site}", deal_id, deal_no, name, value, fields_used, code or "", f"error: {err}", fbtrace])
             if not retryable:
                 auth = isinstance(err_obj, dict) and err_obj.get("code") in (102, 190)
@@ -477,7 +480,7 @@ def process_potential(updated, w_pot, now, mode, log_rows):
 
     cutoff = now - timedelta(days=POT_KEEP_DAYS)
     keep = [r for r in pot.values() if not parse_dt(r[4] if len(r) > 4 else None) or parse_dt(r[4]) >= cutoff]
-    write_rows(w_pot, keep, 8)
+    write_rows(w_pot, keep, 9)
     print(f"potential: candidates={len(cands)} sent_attempts={sent_count}")
     return errors
 
