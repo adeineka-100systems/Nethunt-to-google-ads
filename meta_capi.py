@@ -1,7 +1,8 @@
 """
 NetHunt -> Meta Conversions API:
   - успішні угоди (етап "Завершена угода") як DealWon / CallDealWon;
-  - потенційні угоди (у "В2С угоди" з'явився бюджет) як PotentialPurchase / PotentialCall,
+  - потенційні угоди (у "В2С угоди" з'явився бюджет) як одна подія PotentialDealWon
+    (з 17.12.2026; до того PotentialPurchase / PotentialCall), content_category = cart / call,
     одна подія на угоду (event_id = pot_<ID>), цінність = бюджет на момент виявлення,
     event_time = момент виявлення (для разового досилання з meta_potential_backfill.txt - час створення угоди);
     стан - аркуш meta_potential у Google Таблиці; угоди, створені понад 6 днів тому, не відправляються.
@@ -49,7 +50,7 @@ DEALS_FOLDER_ID = "62a208e4331b7b685df23e2d"     # В2С угоди
 CONTACTS_FOLDER_ID = "62a208e4331b7b685df23e2e"  # Контакти
 WON_STAGE = "Завершена угода"
 # Відправляємо ЛИШЕ угоди з сайту (поле "Тип" або "Тип звернення"). Усе інше ігнорується без запису статусу.
-# Кошик -> DealWon / PotentialPurchase; Вхідний, Get Call, Chat Online -> CallDealWon / PotentialCall
+# Кошик -> DealWon; Вхідний, Get Call, Chat Online -> CallDealWon; потенційні з обох -> PotentialDealWon
 SITE_TYPES = {"кошик"}
 CALL_TYPES = {"вхідний", "get call", "chat online"}
 SITE_SOURCE_TAGS = {"кошик", "корзина"}              # теги "Джерело", якщо "Тип" порожній
@@ -58,8 +59,10 @@ SITE_CONTACT_TYPES = {"кошик"}                       # "Тип зверне
 CALL_CONTACT_TYPES = {"чат"}
 RECLASS_WON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meta_reclass_won.txt")
 BACKFILL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meta_backfill.txt")
-# Потенційні: угода з сайту / вхідний дзвінок, у якій з'явився бюджет -> PotentialPurchase / PotentialCall
-POT_SITE_EVENT, POT_CALL_EVENT = "PotentialPurchase", "PotentialCall"
+# Потенційні: угода з сайту / вхідний дзвінок, у якій з'явився бюджет -> одна подія PotentialDealWon
+POT_EVENT = "PotentialDealWon"
+POT_SITE_EVENT, POT_CALL_EVENT = "PotentialPurchase", "PotentialCall"   # старі назви (до 17.12.2026)
+POT_NAMES = {POT_EVENT, POT_SITE_EVENT, POT_CALL_EVENT}
 POT_BACKFILL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meta_potential_backfill.txt")
 POT_MAX_PER_RUN = 150      # решта піде наступним запуском
 POT_MAX_LOOKUPS = 400      # не більше стільки запитів до NetHunt за запуск на перевірку старих записів
@@ -386,7 +389,7 @@ def notify(text):
 # ---------------- потенційні ----------------
 
 def process_potential(updated, w_pot, now, mode, log_rows):
-    """Угоди з бюджетом -> PotentialPurchase / PotentialCall, по одній події на угоду.
+    """Угоди з бюджетом -> PotentialDealWon, по одній події на угоду.
     Стан (що вже відправлено) - аркуш meta_potential. Повертає список критичних помилок."""
     rows = w_pot.get_all_values()[1:]
     pot = {r[0]: (r + [""] * 9)[:9] for r in rows if r and r[0]}
@@ -431,8 +434,8 @@ def process_potential(updated, w_pot, now, mode, log_rows):
                 prev[7] = "v2"
             continue
         is_call = kind == "call"
-        name = POT_CALL_EVENT if is_call else POT_SITE_EVENT
-        if prev and prev[6].startswith("sent") and prev[2] == name and prev[8] == site:
+        name = POT_EVENT
+        if prev and prev[6].startswith("sent") and prev[2] in POT_NAMES and prev[8] == site:
             prev[7] = "v2"                      # уже відправлено з правильною назвою
             continue
         if prev and prev[4]:
@@ -447,6 +450,7 @@ def process_potential(updated, w_pot, now, mode, log_rows):
         if cid and cid not in contacts:
             contacts[cid] = find_record(CONTACTS_FOLDER_ID, cid)
         event = make_event(deal, contacts.get(cid), name, f"pot_{deal_id}", etime, value, is_call)
+        event["custom_data"]["content_category"] = "call" if is_call else "cart"   # звідки: дзвінок чи кошик
         code, body = send_to_meta(event, site)
         sent_count += 1
         stamp = now.astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S")
