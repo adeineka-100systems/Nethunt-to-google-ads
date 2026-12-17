@@ -1,6 +1,7 @@
 """
 NetHunt -> Meta Conversions API:
-  - успішні угоди (етап "Завершена угода") як DealWon / CallDealWon;
+  - успішні угоди (етап "Завершена угода") як одна подія DealWon (з 17.12.2026; до того DealWon / CallDealWon),
+    content_category = cart / call;
   - потенційні угоди (у "В2С угоди" з'явився бюджет) як одна подія PotentialDealWon
     (з 17.12.2026; до того PotentialPurchase / PotentialCall), content_category = cart / call,
     одна подія на угоду (event_id = pot_<ID>), цінність = бюджет на момент виявлення,
@@ -14,7 +15,7 @@ NetHunt -> Meta Conversions API:
   - одна угода = одна подія: перевіряємо meta_sent_at + event_id = deal_<ID>;
   - event_time = дата закриття (поле "дата закриття угоди для аналітики", інакше "Дата укладання угоди",
     інакше момент виявлення); закриті понад 6 днів тому -> skipped;
-  - Тип = Get Call / Вхідний / Вихідний або "Тип звернення" = дзвінок -> CallDealWon (phone_call), інше -> DealWon;
+  - Тип = Get Call / Вхідний / Вихідний або "Тип звернення" = дзвінок -> action_source phone_call, інше -> system_generated;
   - особисті дані нормалізуються і хешуються SHA-256, порожні поля не передаються;
   - мережеві помилки / 5xx / ліміт -> повтор через 1, 10, 60 хв, далі кожні 6 год, поки угоді < 6 днів;
   - 4xx -> без повтору, помилка в угоді, запуск завершується з помилкою (GitHub надсилає лист);
@@ -50,14 +51,13 @@ DEALS_FOLDER_ID = "62a208e4331b7b685df23e2d"     # В2С угоди
 CONTACTS_FOLDER_ID = "62a208e4331b7b685df23e2e"  # Контакти
 WON_STAGE = "Завершена угода"
 # Відправляємо ЛИШЕ угоди з сайту (поле "Тип" або "Тип звернення"). Усе інше ігнорується без запису статусу.
-# Кошик -> DealWon; Вхідний, Get Call, Chat Online -> CallDealWon; потенційні з обох -> PotentialDealWon
+# Кошик (cart) і Вхідний / Get Call / Chat Online (call) -> DealWon і PotentialDealWon, content_category = cart / call
 SITE_TYPES = {"кошик"}
 CALL_TYPES = {"вхідний", "get call", "chat online"}
 SITE_SOURCE_TAGS = {"кошик", "корзина"}              # теги "Джерело", якщо "Тип" порожній
 CALL_SOURCE_TAGS = {"вхідний", "get call", "chat online"}
 SITE_CONTACT_TYPES = {"кошик"}                       # "Тип звернення", якщо і "Джерело" не допомогло
 CALL_CONTACT_TYPES = {"чат"}
-RECLASS_WON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meta_reclass_won.txt")
 BACKFILL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meta_backfill.txt")
 # Потенційні: угода з сайту / вхідний дзвінок, у якій з'явився бюджет -> одна подія PotentialDealWon
 POT_EVENT = "PotentialDealWon"
@@ -221,7 +221,7 @@ def norm_city(s):
 # ---------------- подія ----------------
 
 def deal_kind(f):
-    """'site' (кошик: DealWon), 'call' (вхідний / Get Call / Chat Online: CallDealWon) або None.
+    """'site' (кошик), 'call' (вхідний / Get Call / Chat Online) або None (не відправляємо).
     Спершу поле "Тип"; якщо порожнє - теги "Джерело"; далі "Тип звернення"."""
     t = first(f.get(F["type"])).lower()
     if t:
@@ -322,8 +322,9 @@ def build_event(deal, contact, now):
     if value <= 0:
         return None, "waiting: no budget"  # не блокує: відправиться, коли з'явиться бюджет
     is_call = deal_kind(f) == "call"
-    return make_event(deal, contact, "CallDealWon" if is_call else "DealWon", f"deal_{rec_id(deal)}",
-                      etime, value, is_call), None
+    event = make_event(deal, contact, "DealWon", f"deal_{rec_id(deal)}", etime, value, is_call)
+    event["custom_data"]["content_category"] = "call" if is_call else "cart"
+    return event, None
 
 
 def send_to_meta(event, site):
@@ -519,31 +520,6 @@ def main():
                 d = find_record(DEALS_FOLDER_ID, deal_id)
                 if d and not first((d.get("fields") or {}).get(F["sent_at"])):
                     deals[deal_id] = d
-    # разова переправка: угоди Get Call / Chat Online, що до 27.11 14:35 пішли як DealWon -> CallDealWon
-    reclassed = set(filter(None, state.get("won_reclassed", "").split(",")))
-    if os.path.exists(RECLASS_WON_FILE):
-        for line in open(RECLASS_WON_FILE, encoding="utf-8"):
-            deal_id = line.split("#")[0].strip()
-            if not deal_id or deal_id in reclassed:
-                continue
-            d = find_record(DEALS_FOLDER_ID, deal_id)
-            f = (d or {}).get("fields") or {}
-            if not d or first(f.get(F["stage"])) != WON_STAGE or deal_kind(f) != "call" or deal_site(f) is None:
-                reclassed.add(deal_id)
-                continue
-            cid = first(f.get(F["contact"]))
-            ev, skip = build_event(d, find_record(CONTACTS_FOLDER_ID, cid) if cid else None, now)
-            stamp = now.astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S")
-            if skip:
-                reclassed.add(deal_id)
-                continue
-            code, body = send_to_meta(ev, deal_site(f))
-            ok = code == 200 and isinstance(body, dict) and body.get("events_received") == 1
-            print(f"reclass {first(f.get(F['number']))}: {ev['event_name']} http={code} ok={ok}")
-            if ok:
-                reclassed.add(deal_id)
-        state["won_reclassed"] = ",".join(sorted(reclassed))
-
     # повтори, яким настав час
     for deal_id, q in queue.items():
         if deal_id not in deals and parse_dt(q["next_try"]) and parse_dt(q["next_try"]) <= now:
